@@ -1,7 +1,9 @@
 """Run from the repository root with python tests/test_ch02.py."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import contextlib
 import hashlib
+import io
 import importlib
 import json
 import sys
@@ -38,6 +40,76 @@ class ChapterChecks(unittest.TestCase):
         b, y = audit.read_file(audit.FILE_SPECS[1])
         np.testing.assert_equal(b[::-1], axis)
         np.testing.assert_equal(y[:, ::-1], x)
+
+    def test_flags_follow_row_positions(self):
+        meta = audit.make_sample_table()
+        spec = audit.FILE_SPECS[0]
+        axis, x = audit.read_file(spec)
+        path = audit.SPECTRA_DIR / spec["file"]
+        expected = json.loads(audit.DICTIONARY_PATH.read_text(encoding="utf-8"))
+        for labels in (range(23, -1, -1), range(1, 25), ["scan"] * 24):
+            with self.subTest(first=labels[0]):
+                meta.index = labels
+                result = audit.build_data_dictionary(path, axis, x, meta, audit.audit_rows(meta, x, axis))
+                for key in ("sample_table", "quality_flag"):
+                    self.assertEqual(result[key], expected[key])
+
+    def test_csv_short_row_is_not_an_empty_cell(self):
+        with TemporaryDirectory() as tmp, patch.object(audit, "SPECTRA_DIR", Path(tmp)):
+            spec = audit.FILE_SPECS[0]
+            path = Path(tmp) / spec["file"]
+            for last in ("3", "", "3,inf", "3,-inf", "3,4,5", "3,bad"):
+                with self.subTest(last=last):
+                    path.write_text("400,402\n1,2\n" + last + "\n", encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "第 3 行"):
+                        audit.read_file(spec)
+            path.write_text("400,402\n1,2\n3,\n", encoding="utf-8")
+            self.assertTrue(np.isnan(audit.read_file(spec)[1][1, 1]))
+
+    def test_unknown_units_are_not_compatible(self):
+        axis = np.arange(4.)
+        for unit in ("", "   "):
+            self.assertFalse(audit.grids_compatible(axis, axis, unit, unit))
+
+    @contextlib.contextmanager
+    def example_folder(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            with patch.object(audit, "SPECTRA_DIR", folder), patch.object(
+                    audit, "HERE", folder), patch.object(audit, "DICTIONARY_PATH", folder / "test.json"):
+                audit.ensure_example_files()
+                yield folder
+
+    def test_changed_b_is_not_reported_as_identical(self):
+        with self.example_folder() as folder:
+            path = folder / audit.FILE_SPECS[1]["file"]
+            rows = path.read_text(encoding="utf-8").splitlines()
+            rows[1] = "123.0," + rows[1].split(",", 1)[1]
+            path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                audit.main()
+            self.assertIn("反转核验未通过", out.getvalue())
+            self.assertNotIn("不能重复计数", out.getvalue())
+
+    def test_wrong_axis_unit_preserves_dictionary(self):
+        with self.example_folder(), contextlib.redirect_stdout(io.StringIO()):
+            audit.main()
+            before = audit.DICTIONARY_PATH.read_bytes()
+            with patch.dict(audit.FILE_SPECS[0], unit="nm"):
+                with self.assertRaisesRegex(ValueError, "未更新字典"):
+                    audit.main()
+            self.assertEqual(audit.DICTIONARY_PATH.read_bytes(), before)
+
+    def test_invalid_rows_fail_before_counting(self):
+        meta = audit.make_sample_table()
+        y = np.ones((24, 2))
+        y[0, 1] = -np.inf
+        with self.assertRaisesRegex(ValueError, "无穷"):
+            audit.audit_rows(meta, y, np.arange(2))
+        meta.loc[2, "sample_id"] = "   "
+        with self.assertRaisesRegex(ValueError, "空白"):
+            audit.audit_rows(meta, np.ones_like(y), np.arange(2))
 
     def test_axis_direction_is_separate_from_grid_alignment(self):
         reports = []
@@ -155,6 +227,15 @@ class ChapterChecks(unittest.TestCase):
         self.assertAlmostEqual(after["fwhm"]-before["fwhm"], 5.69, places=2)
         double = s.PEAK_MAIN + s.gaussian(x, 1070, 2, .7)
         self.assertAlmostEqual(s.peak_metrics(double, x, 900, 1100)["fwhm"], 42.39, places=1)
+
+    def test_sg_scan_reports_area_and_width(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            signal.main()
+        rows = [line.split() for line in out.getvalue().splitlines() if line.strip()[:1].isdigit()]
+        self.assertEqual([int(row[0]) for row in rows], list(range(11, 102, 2)))
+        self.assertTrue(all(int(row[1]) == int(row[0]) - 1 for row in rows))
+        self.assertEqual(rows[30], ["71", "70", "0.9159", "0.9909", "1.0019", "5.69"])
 
     def test_covariance_figure(self):
         root = ET.parse(ROOT / "assets/graphs/ch02-interp-covariance.svg")

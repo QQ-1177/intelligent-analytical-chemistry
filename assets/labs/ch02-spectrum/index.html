@@ -63,8 +63,8 @@ td:last-child{font-weight:600;color:#007268}
 <div class="panel">
 <div class="row"><label for="file">对照文件</label><select id="file"><option value="B">B · 同一批扫描的另一份导出</option><option value="C">C · 另一份网格</option><option value="U">模拟 · 坐标单位改为 nm</option><option value="D">模拟 · 同网格的新样品</option></select></div>
 <table><thead><tr><th>检查项</th><th>参照 A</th><th id="other"></th></tr></thead><tbody id="comparison"></tbody></table>
-<div class="row"><label for="col">对照第 <output id="num"></output> 列</label><input type="range" id="col" min="1" max="701" value="1"><button id="mid">中间列</button></div>
-<p id="contrast" class="note"></p>
+<div class="row"><label for="col">对照第 <output id="num"></output> 列</label><input type="range" id="col" min="1" max="701" value="1"><button id="mid">中间列</button><button id="repeat" hidden>定位重复列</button></div>
+<p id="contrast" class="note" aria-live="polite"></p>
 <div id="quiz"><strong>你的判断</strong><div id="cases"><button data-choice="yes">可以追加</button><button data-choice="sort">同步反转并去重</button><button data-choice="wait">暂缓并核查</button></div>
 <p id="answer" role="status"></p></div></div>
 <details><summary>数据来源与计数口径</summary>本页按练习 01 的 CSV 表头规则重建 A、B、C 轴。A 的 24 行来自 12 个独立样品各扫描 2 次。B 反向保存同一批数据。两种模拟选项仅用于检验判据。表格按第 1 列起算，Python 下标从 0 开始。</details>
@@ -140,16 +140,26 @@ function describe(v,unit){
   return [v.length,unit,v[0]+' → '+v[v.length-1],Math.min(...steps)+' 至 '+Math.max(...steps),v.length-new Set(v).size];
 }
 function compare(){
-  const f=$('file').value,i=+$('col').value-1,v=axes[f],u=f==='U'?'nm':'cm⁻¹';
+  const f=$('file').value,v=axes[f],u=f==='U'?'nm':'cm⁻¹';
+  $('col').max=v.length;
+  const i=+$('col').value-1;
+  $('repeat').hidden=f!=='C';
   const left=describe(A,'cm⁻¹'),right=describe(v,u);
   $('other').textContent=f==='B'||f==='C'?f:'模拟文件';
   $('comparison').innerHTML=['列数','单位','首列 → 末列','绝对步长范围','多余重复列'].map((t,j)=>'<tr><td>'+t+'</td><td>'+left[j]+'</td><td>'+right[j]+'</td></tr>').join('');
   $('num').textContent=i+1;
-  $('contrast').textContent='A 为 '+A[i]+' cm⁻¹，对照为 '+v[i]+' '+u+'。'+(A[i]===v[i]?'单列相同还要核对全轴与单位。':'按列号对齐会错配坐标。');
+  let msg=i<A.length?'A 为 '+A[i]+' cm⁻¹':'A 只有 '+A.length+' 列，没有这一列';
+  msg+='，对照为 '+v[i]+' '+u+'。';
+  if(f==='U')msg+='数值相同，物理量不同，不能直接对齐。';
+  else if(f==='C' && (v[i]===v[i-1] || v[i]===v[i+1]))
+    msg+='C 的第 1000、1001 列都是 1399 cm⁻¹，下一列跳到 1401 cm⁻¹。';
+  else if(i<A.length)msg+=A[i]===v[i]?'单列相同还要核对全轴与单位。':'按列号对齐会错配坐标。';
+  $('contrast').textContent=msg;
 }
-$('file').onchange=()=>{compare();$('answer').textContent='';document.querySelectorAll('[data-choice]').forEach(b=>b.removeAttribute('aria-pressed'))};
+$('file').onchange=()=>{$('col').value=1;compare();$('answer').textContent='';document.querySelectorAll('[data-choice]').forEach(b=>b.removeAttribute('aria-pressed'))};
 $('col').oninput=compare;
-$('mid').onclick=()=>{$('col').value=351;compare()};
+$('mid').onclick=()=>{$('col').value=(+$('col').max+1)/2;compare()};
+$('repeat').onclick=()=>{$('col').value=1001;compare()};
 const solutions={
  B:['sort','把坐标和强度列一起反转。B 是 A 的另一次导出，去重后仍只有 12 个独立样品。'],
  C:['wait','1399 cm⁻¹ 出现两次，1400 cm⁻¹ 缺失。先查原文件，再决定是否在共同区间内插值。'],

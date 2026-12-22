@@ -77,12 +77,27 @@ def read_file(spec: dict) -> tuple[np.ndarray, np.ndarray]:
     path = SPECTRA_DIR / spec["file"]
     # 不用 pandas 自动生成的列名读取，因为重复坐标会被自动改写成 1399.0.1；
     # 这里直接解析表头，保留原始坐标与重复项。
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        header = next(csv.reader(handle))
-    axis = np.asarray([float(value) for value in header], dtype=float)
-    matrix = pd.read_csv(path, skiprows=1, header=None).to_numpy(dtype=float)
-    if matrix.shape[1] != axis.size or axis.size < 2 or not np.isfinite(axis).all():
-        raise ValueError(f"{path.name} 的坐标无效或表头与强度列数不一致")
+    rows = []
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.reader(handle)
+        axis = np.asarray(next(reader, []), dtype=float)
+        if axis.size < 2 or not np.isfinite(axis).all():
+            raise ValueError(f"{path.name} 的坐标无效")
+        # 保留显式空单元格。短行和整行缺失会破坏列或行对应关系。
+        for fields in reader:
+            where = f"{path.name} 第 {reader.line_num} 行"
+            if len(fields) != axis.size:
+                raise ValueError(f"{where} 有 {len(fields)} 列，表头有 {axis.size} 列")
+            try:
+                row = np.asarray([v if v.strip() else np.nan for v in fields], dtype=float)
+            except ValueError as exc:
+                raise ValueError(f"{where} 含非数值强度") from exc
+            if np.isinf(row).any():
+                raise ValueError(f"{where} 含无穷强度")
+            rows.append(row)
+    if not rows:
+        raise ValueError(f"{path.name} 缺少光谱数据行")
+    matrix = np.stack(rows)
     axis.setflags(write=False)
     matrix.setflags(write=False)
     return axis, matrix
@@ -143,7 +158,7 @@ def difference_classes(a: np.ndarray, b: np.ndarray, sa: dict, sb: dict) -> list
 
 def grids_compatible(a, b, unit_a, unit_b):
     """严格同网格判据，坐标通过后仍须单独检查样品身份与标定。"""
-    return bool(unit_a and unit_a == unit_b and a.size >= 2
+    return bool(unit_a and unit_a.strip() and unit_a == unit_b and a.size >= 2
                 and np.isfinite(a).all() and np.array_equal(a, b)
                 and summarise_axis(a, unit_a)["monotonic"])
 
@@ -153,6 +168,10 @@ def audit_rows(
 ) -> dict:
     if matrix.shape != (len(meta), axis.size) or meta[["sample_id", "replicate"]].isna().any().any():
         raise ValueError("检查样品表、重复编号和光谱矩阵的对应关系")
+    if meta["sample_id"].astype(str).str.strip().eq("").any():
+        raise ValueError("样品编号不能为空白")
+    if np.isinf(matrix).any():
+        raise ValueError("强度含无穷值，请先核对原始文件")
     summary = summarise_axis(axis)
     scans = meta.drop_duplicates(["sample_id", "replicate"])
     counts = scans.groupby("sample_id").size()
@@ -200,7 +219,8 @@ def build_data_dictionary(
     raw_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
     sample_table = []
     quality_flag = []
-    for row_index, row in meta.iterrows():
+    # 样品表与矩阵须事先按扫描顺序对齐。DataFrame 标签不代表矩阵行号。
+    for row_index, (_, row) in enumerate(meta.iterrows()):
         missing_columns = np.flatnonzero(np.isnan(matrix[row_index])).astype(int)
         saturated_columns = np.flatnonzero(matrix[row_index] >= 65535).astype(int)
         flags = []
@@ -331,7 +351,12 @@ def main() -> None:
                 )
     print(f"observed_difference_classes: {sorted(observed)}")
     print(f"direct_column_concatenation: {compatible} (grid check only)")
-    print("按列号对齐后沿样品方向追加，仍需核对身份。A、B 是同一批扫描的两种导出，不能重复计数。")
+    a, b = loaded[:2]
+    matched = grids_compatible(a["axis"], b["axis"][::-1], a["spec"]["unit"], b["spec"]["unit"])
+    if matched and np.array_equal(a["matrix"], b["matrix"][:, ::-1], equal_nan=True):
+        print("A、B 同步反转核验通过。按示例采集记录，两者来自同一批扫描，不能重复计数。")
+    else:
+        print("A、B 反转核验未通过。请检查坐标、单位、强度和扫描标识，暂缓追加或去重。")
 
     base = loaded[0]
     meta = make_sample_table()
@@ -344,6 +369,9 @@ def main() -> None:
         f"同一 sample_id+replicate 冲突: {report['conflicting_replicate_rows']} 行"
     )
 
+    # 示例字典固定使用拉曼位移，不能把其他单位或有问题的坐标写成标准示例。
+    if base["spec"]["unit"] != "cm^-1" or not np.array_equal(base["axis"], np.arange(400., 1801., 2.)):
+        raise ValueError("文件 A 与示例的 400–1800 cm^-1 升序网格不符，未更新字典")
     dictionary = build_data_dictionary(
         SPECTRA_DIR / base["spec"]["file"],
         base["axis"],
@@ -357,6 +385,7 @@ def main() -> None:
     DICTIONARY_PATH.write_text(
         json.dumps(dictionary, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
+        newline="\n",
     )
     print(f"\n已写出六层数据对象示例: {DICTIONARY_PATH.relative_to(HERE)}")
     print(

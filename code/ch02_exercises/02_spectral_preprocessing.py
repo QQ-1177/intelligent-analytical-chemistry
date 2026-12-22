@@ -1,7 +1,7 @@
 """比较 SNV、MSC、Savitzky–Golay 与基线校正，并评估峰形和下游校准误差。
 
-本脚本故意保留 `clean` 作为仿真真值，用于计算峰位偏差、峰面积保持率、
-半峰宽变化和校准误差；MSC 的参照不再是 `clean`，而是训练集实测谱的均值。
+用无噪诊断谱评估峰位偏差、峰面积保持率和半峰宽变化，用测试集浓度评估
+校准误差。MSC 的参照是训练集实测谱的均值。
 合成数据只用于教学，不代表真实仪器或真实药品样品。
 """
 from __future__ import annotations
@@ -215,16 +215,21 @@ def main():
         f"local clean FWHM: main={reference_main['fwhm']:.1f} cm^-1, "
         f"matrix={reference_matrix['fwhm']:.1f} cm^-1"
     )
-    print(f"{'window':>6s} {'main_height_ret':>16s} {'matrix_height_ret':>18s}")
+    print(
+        f"{'window':>6s} {'span_cm-1':>10s} {'main_height_ret':>16s} {'matrix_height_ret':>18s} "
+        f"{'main_area_ret':>14s} {'main_dFWHM_cm-1':>16s}"
+    )
     for window in range(11, 102, 2):
         smoothed = savgol_filter(CLEAN_DIAG, window, 3)
         main_metrics = peak_metrics(smoothed, X_AXIS, 900.0, 1100.0)
         matrix_metrics = peak_metrics(smoothed, X_AXIS, 1150.0, 1350.0)
         print(
-            f"{window:6d} {main_metrics['height'] / reference_main['height']:16.4f} "
-            f"{matrix_metrics['height'] / reference_matrix['height']:18.4f}"
+            f"{window:6d} {window - 1:10d} {main_metrics['height'] / reference_main['height']:16.4f} "
+            f"{matrix_metrics['height'] / reference_matrix['height']:18.4f} "
+            f"{main_metrics['area'] / reference_main['area']:14.4f} "
+            f"{main_metrics['fwhm'] - reference_main['fwhm']:16.2f}"
         )
-    print("当窗口接近对应峰的 FWHM 时，峰高保持率开始明显下降。")
+    print("保持率为比值，1 表示 100%。比较 43、71、101 点窗口，观察窄峰的峰高、面积与半峰宽如何变化。")
 
 
 if __name__ == "__main__":
